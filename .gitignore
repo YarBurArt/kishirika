@@ -36,3 +36,4 @@ go.work.sum
 bin/
 result
 result-*
+cmd/kishirika/kishirika
