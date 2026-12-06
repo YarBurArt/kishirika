@@ -29,6 +29,15 @@ jobs:
       - name: Run tests with race cond checks
         run: go test -v -race -p 1 -coverprofile=coverage.out ./...
 
+      # The PoC runner executes untrusted exploits, so keep every verdict and
+      # diff branch covered.
+      - name: Enforce internal/poc coverage
+        run: |
+          go test -p 1 -coverprofile=poc.out ./internal/poc
+          total=$(go tool cover -func=poc.out | awk '/^total:/ {gsub("%","",$3); print $3}')
+          echo "internal/poc coverage: ${total}%"
+          awk -v total="$total" 'BEGIN { if (total + 0 < 100) exit 1 }'
+
   lint-with-sec:
     runs-on: ubuntu-latest
     steps:
