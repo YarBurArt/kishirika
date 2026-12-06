@@ -395,9 +395,13 @@ func TestNonceAndKVM(t *testing.T) {
 	if err := kvmOpen(); err == nil {
 		t.Fatal("expected missing kvm error")
 	}
-	kvmPath = oldKVM
+	success := filepath.Join(t.TempDir(), "kvm")
+	if err := os.WriteFile(success, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kvmPath = success
 	if err := kvmOpen(); err != nil {
-		t.Skipf("host has no usable /dev/kvm: %v", err)
+		t.Fatalf("kvmOpen on a readable file: %v", err)
 	}
 }
 
