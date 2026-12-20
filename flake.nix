@@ -26,7 +26,7 @@
             pname = "kishirika";
             version = "0.1.0"; # same as main.toolVersion
             src = ./.;
-            vendorHash = null; # no external modules
+            vendorHash = "sha256-uwBJAqN4sIepiiJf9lCDumLqfKJEowQO2tOiSWD3Fig=";
             meta = {
               description = "This tool checks the practical functionality of linux kernel exploits & hardening";
               homepage = "https://github.com/YarBurArt/kishirika";
