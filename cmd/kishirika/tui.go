@@ -643,3 +643,213 @@ func (m tuiModel) pageLines() int { return max(5, m.height-16) }
 
 func (m tuiModel) spin() string { return spinner[m.frame%len(spinner)] }
 
+func (m tuiModel) View() string {
+	var b strings.Builder
+	b.WriteString(titleStyle.Render("kishirika"))
+	b.WriteString("   ")
+	for i, name := range tabNames {
+		if i == m.tab {
+			b.WriteString(tabActive.Render(name))
+		} else {
+			b.WriteString(tabInactive.Render(name))
+		}
+		b.WriteString(" ")
+	}
+	b.WriteString("\n")
+	b.WriteString(dimStyle.Render(m.hostLine()))
+	b.WriteString("\n\n")
+
+	switch m.tab {
+	case tabHardening:
+		b.WriteString(m.hardeningView())
+	case tabAuto:
+		b.WriteString(m.autoView())
+	case tabFilters:
+		b.WriteString(m.filtersView())
+	}
+	b.WriteString("\n" + dimStyle.Render(m.helpLine()))
+	return b.String()
+}
+
+func (m tuiModel) hostLine() string {
+	if !m.infoLoaded {
+		return "loading host…"
+	}
+	parts := []string{m.info.Hostname, m.info.Kernel, m.info.Distro, m.info.Arch}
+	if m.info.SELinux != nil {
+		parts = append(parts, "selinux "+m.info.SELinux.String())
+	}
+	var keep []string
+	for _, p := range parts {
+		if p != "" {
+			keep = append(keep, p)
+		}
+	}
+	return strings.Join(keep, "  ")
+}
+
+func (m tuiModel) helpLine() string {
+	var help string
+	switch m.tab {
+	case tabHardening:
+		help = "tab switch  j/k PgUp/PgDn g/G scroll  wheel  v verbose  r re-run  q/esc cancel running check  ctrl+c quit"
+	case tabAuto:
+		if m.autoRunning {
+			help = "running  q/esc cancel check (keeps results)  j/k PgUp/PgDn g/G scroll  ctrl+c quit"
+		} else {
+			help = "tab switch  enter/r run  j/k PgUp/PgDn g/G scroll  c copy links  e export  q back to hardening  ctrl+c quit"
+		}
+	default:
+		help = "tab switch  j/k rows  ←/→/space/enter change  q/esc cancel running check  ctrl+c quit"
+	}
+	if m.notice != "" {
+		help = m.notice + "   " + help
+	}
+	return help
+}
+
+func (m tuiModel) paneWidth() int { return max(40, m.width-4) }
+
+func (m tuiModel) hardeningView() string {
+	var b strings.Builder
+	if m.hardRunning {
+		b.WriteString(secondStyle.Render(m.spin()+" checking host…") + "\n\n")
+	} else if !m.hardLoaded {
+		b.WriteString(dimStyle.Render("press r to run checks") + "\n\n")
+	} else {
+		for _, fam := range m.result.Families {
+			b.WriteString(familySummary(fam) + "\n")
+		}
+		b.WriteString("\n")
+	}
+	findings := m.visibleFindings()
+	var table strings.Builder
+	start := m.findTop
+	for i := start; i < min(len(findings), start+m.pageLines()); i++ {
+		f := findings[i]
+		line := fmt.Sprintf("  %-9s %-5s %s", sevText(f.Severity), f.Status, f.Key)
+		if i == m.findSel {
+			table.WriteString(accentStyle.Render("▸") + selectedStyle.Render(line[2:]) + "\n")
+		} else {
+			table.WriteString(secondStyle.Render(line) + "\n")
+		}
+	}
+	if len(findings) == 0 && m.hardLoaded {
+		table.WriteString(dimStyle.Render("  nothing matches the current filters") + "\n")
+	}
+	b.WriteString(paneStyle.Width(m.paneWidth()).Render(table.String()))
+	b.WriteString("\n")
+	var detail string
+	if m.hardLoaded && len(findings) > 0 {
+		detail = findingDetail(findings[min(m.findSel, len(findings)-1)], m.paneWidth()-4)
+	} else {
+		detail = dimStyle.Render("Select a finding to see details.")
+	}
+	b.WriteString(paneStyle.Width(m.paneWidth()).Render(detail))
+	return b.String()
+}
+
+func familySummary(fam check.Family) string {
+	if !fam.Ran {
+		return fmt.Sprintf("%s: not checked (%s)", fam.Name, fam.Reason)
+	}
+	var c check.Counts
+	for _, f := range fam.Findings {
+		c.Add(f)
+	}
+	line := fmt.Sprintf("%s %d pass  ", fam.Name, c.Pass)
+	if c.Fail > 0 {
+		line += failStyle.Render(fmt.Sprintf("%d fail", c.Fail))
+	} else {
+		line += passStyle.Render("0 fail")
+	}
+	line += fmt.Sprintf("  %d skip", c.Skip)
+	return line
+}
+
+func findingDetail(f check.Finding, width int) string {
+	var b strings.Builder
+	// The row already shows key, status and severity; only add what it lacks.
+	fmt.Fprintf(&b, "expect %s  actual %s", f.Expect, f.Actual)
+	if f.Reason != "" {
+		fmt.Fprintf(&b, "  %s", f.Reason)
+	}
+	b.WriteString("\n")
+	if f.Rationale != "" {
+		b.WriteString(wrapText(f.Rationale, width) + "\n")
+	}
+	return b.String()
+}
+
+func (m tuiModel) autoView() string {
+	if m.autoRunning || (m.autoCancelled && !m.autoDone) {
+		var b strings.Builder
+		if m.autoCancelled {
+			b.WriteString(secondStyle.Render("auto-check cancelled, results so far") + "\n\n")
+		} else {
+			b.WriteString(secondStyle.Render(m.spin()+" auto-check running") + "\n\n")
+		}
+		lines := m.liveLines
+		end := max(0, len(lines)-m.liveBack)
+		start := max(0, end-m.liveWindow())
+		for _, line := range lines[start:end] {
+			b.WriteString(line + "\n")
+		}
+		if len(lines) == 0 {
+			b.WriteString(dimStyle.Render("contacting OSV / NVD / CISA KEV…"))
+		}
+		return paneStyle.Width(m.paneWidth()).Render(b.String())
+	}
+	if !m.autoDone {
+		return paneStyle.Width(m.paneWidth()).Render(
+			"Press enter to start the full pipeline:\n\n" +
+				"  1. OSV affected-set by kernel version (kernel CNA ranges)\n" +
+				"  2. NVD CVSS metadata + CISA KEV annotation\n" +
+				"  3. PoC search: NVD exploit refs first, then GitHub (all CVEs)\n" +
+				"  4. Up to 4 parallel PoC runs in microVMs\n")
+	}
+	s := m.autoRep.Summary()
+	visible := m.visibleCVEs()
+	var b strings.Builder
+	if m.autoErr != "" {
+		b.WriteString(errStyle.Render("error: "+m.autoErr) + "\n")
+	}
+	if m.autoCancelled {
+		b.WriteString(secondStyle.Render("auto-check cancelled, showing results found so far") + "\n")
+	}
+	fmt.Fprintf(&b, "%d affected  %s  %d with PoC  %d runs  ", s.CVEs, kevText(s.InKEV), s.WithPoC, s.Runs)
+	if s.Reproduced > 0 {
+		b.WriteString(accentStyle.Render(fmt.Sprintf("%d reproduced", s.Reproduced)))
+	} else {
+		b.WriteString("0 reproduced")
+	}
+	b.WriteString("\n\n")
+
+	var table strings.Builder
+	start := m.cveTop
+	for i := start; i < min(len(visible), start+m.pageLines()); i++ {
+		line := cveRow(m.autoRep, visible[i])
+		if i == m.cveSel {
+			table.WriteString(accentStyle.Render("▸") + selectedStyle.Render(line[2:]) + "\n")
+		} else {
+			table.WriteString(line + "\n")
+		}
+	}
+	if len(visible) == 0 {
+		table.WriteString(dimStyle.Render("  no PoCs found for this kernel") + "\n")
+	}
+	if len(visible) > m.pageLines() {
+		fmt.Fprintf(&table, "%s\n", dimStyle.Render(fmt.Sprintf("  %d/%d", min(m.cveSel+1, len(visible)), len(visible))))
+	}
+	b.WriteString(paneStyle.Width(m.paneWidth()).Render(table.String()))
+	b.WriteString("\n")
+	var detail string
+	if len(visible) > 0 {
+		detail = cveDetail(m.autoRep, visible[min(m.cveSel, len(visible)-1)], m.paneWidth()-4)
+	} else {
+		detail = dimStyle.Render("No CVE selected.")
+	}
+	b.WriteString(paneStyle.Width(m.paneWidth()).Render(detail))
+	return b.String()
+}
+
