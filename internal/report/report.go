@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"text/tabwriter"
 	"time"
 
@@ -18,6 +19,32 @@ type Options struct {
 	ToolVersion string
 	Verbose     bool
 	Now         time.Time
+	// MinSeverity hides findings below this level from the text report.
+	// Empty means info. JSON is never filtered, so the machine output stays
+	// the same.
+	MinSeverity check.Severity
+	// Families restricts the text report to these family names (empty = all).
+	Families []string
+}
+
+// HiddenCount reports how many findings the filters hide from the text report.
+func HiddenCount(res check.Result, opt Options) int {
+	hidden := 0
+	for _, fam := range res.Families {
+		for _, f := range fam.Findings {
+			if !visible(f, opt) {
+				hidden++
+			}
+		}
+	}
+	return hidden
+}
+
+func visible(f check.Finding, opt Options) bool {
+	if len(opt.Families) > 0 && !slices.Contains(opt.Families, f.Family) {
+		return false
+	}
+	return f.Severity.Rank() >= opt.MinSeverity.Rank()
 }
 
 type jsonResult struct {
@@ -37,8 +64,11 @@ func Text(w io.Writer, res check.Result, info host.Info, opt Options) error {
 
 	printed := false
 	for _, fam := range res.Families {
-		visible := shown(fam.Findings, opt.Verbose)
-		if !fam.Ran || len(visible) == 0 {
+		if len(opt.Families) > 0 && !slices.Contains(opt.Families, fam.Name) {
+			continue
+		}
+		listed := shown(fam.Findings, opt)
+		if !fam.Ran || len(listed) == 0 {
 			continue
 		}
 		if printed {
@@ -48,7 +78,7 @@ func Text(w io.Writer, res check.Result, info host.Info, opt Options) error {
 		printed = true
 
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-		for _, f := range visible {
+		for _, f := range listed {
 			if f.Status == check.Skip {
 				target := f.Key
 				if f.Actual != "" {
@@ -71,6 +101,9 @@ func Text(w io.Writer, res check.Result, info host.Info, opt Options) error {
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	for _, fam := range res.Families {
+		if len(opt.Families) > 0 && !slices.Contains(opt.Families, fam.Name) {
+			continue
+		}
 		fmt.Fprintf(tw, "%s:\t%s\n", fam.Name, summary(fam))
 	}
 	return tw.Flush()
@@ -120,10 +153,13 @@ func stamp(at time.Time) string {
 	return at.Format("2006-01-02 15:04:05 MST")
 }
 
-func shown(findings []check.Finding, verbose bool) []check.Finding {
+func shown(findings []check.Finding, opt Options) []check.Finding {
 	out := make([]check.Finding, 0, len(findings))
 	for _, f := range findings {
-		if verbose || f.Status == check.Fail {
+		if !visible(f, opt) {
+			continue
+		}
+		if opt.Verbose || f.Status == check.Fail {
 			out = append(out, f)
 		}
 	}

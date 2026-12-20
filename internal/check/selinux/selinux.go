@@ -1,6 +1,7 @@
 package selinux
 
 import (
+	"context"
 	"errors"
 
 	"github.com/YarBurArt/kishirika/internal/baseline"
@@ -12,8 +13,11 @@ const Family = "selinux"
 
 // The +2 keeps the state pair from reallocating the boolean findings.
 func Evaluate(checks []baseline.SELinuxCheck, r host.Reader, state *host.SELinux) []check.Finding {
-	findings := make([]check.Finding, 0, len(checks)+2)
+	findings := make([]check.Finding, 0, len(checks)+4)
 	findings = append(findings, stateFindings(state)...)
+	if pr, ok := r.(PolicyReader); ok {
+		findings = append(findings, PolicyFindings(context.Background(), pr)...)
+	}
 
 	return append(findings, check.MapAll(checks, func(c baseline.SELinuxCheck) check.Finding {
 		return evaluateOne(c, r)

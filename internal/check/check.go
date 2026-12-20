@@ -30,6 +30,40 @@ var severityRank = map[Severity]int{Info: 0, Low: 1, Medium: 2, High: 3, Critica
 
 func (s Severity) Rank() int { return severityRank[s] }
 
+// ParseSeverity accepts the lowercase names used on the CLI (and, for NVD,
+// the uppercase ones). Unknown values map to Info with ok=false.
+func ParseSeverity(s string) (Severity, bool) {
+	switch Severity(strings.ToLower(strings.TrimSpace(s))) {
+	case Info:
+		return Info, true
+	case Low:
+		return Low, true
+	case Medium:
+		return Medium, true
+	case High:
+		return High, true
+	case Critical:
+		return Critical, true
+	}
+	return Info, false
+}
+
+// SeverityFromScore derives a severity from a CVSS base score.
+func SeverityFromScore(score float64) Severity {
+	switch {
+	case score >= 9.0:
+		return Critical
+	case score >= 7.0:
+		return High
+	case score >= 4.0:
+		return Medium
+	case score > 0:
+		return Low
+	default:
+		return Info
+	}
+}
+
 // Predicate is "not weaker than the baseline": >= accepts 2 where the profile
 // asked 1, and `in` handles 2|3|4, which has no order.
 type Predicate struct {

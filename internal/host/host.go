@@ -1,11 +1,13 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -26,6 +28,9 @@ type Reader interface {
 	Boolean(name string) (current, pending bool, err error)
 }
 
+// ExecFunc runs a helper tool (semodule/semanage) and captures its output.
+type ExecFunc func(ctx context.Context, name string, args ...string) ([]byte, []byte, error)
+
 type Linux struct {
 	SysctlRoot    string
 	BooleanRoot   string
@@ -34,9 +39,21 @@ type Linux struct {
 	OSRelease     string
 	Cmdline       string
 	ChangeLogBase string
+	Exec          ExecFunc
+	LookPath      func(string) (string, error)
 
 	mu    sync.Mutex
 	dated map[string]time.Time
+
+	// Policy tool output is cached per instance: subprocesses cost ~50ms
+	// each, and one run (or benchmark loop) evaluates policy once.
+	polMu       sync.Mutex
+	polMods     []string
+	polModsErr  error
+	polModsDone bool
+	polDomains  []string
+	polDomErr   error
+	polDomDone  bool
 }
 
 func NewLinux() *Linux {
@@ -48,7 +65,33 @@ func NewLinux() *Linux {
 		OSRelease:     "/etc/os-release",
 		Cmdline:       "/proc/cmdline",
 		ChangeLogBase: "https://cdn.kernel.org/pub/linux/kernel",
+		Exec:          runExec,
+		LookPath:      exec.LookPath,
 	}
+}
+
+func runExec(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+	// #nosec G204 -- name and args are built by this package, never by callers.
+	cmd := exec.CommandContext(ctx, name, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+func (l *Linux) execFn() ExecFunc {
+	if l.Exec != nil {
+		return l.Exec
+	}
+	return runExec
+}
+
+func (l *Linux) lookPathFn() func(string) (string, error) {
+	if l.LookPath != nil {
+		return l.LookPath
+	}
+	return exec.LookPath
 }
 
 // Info is what the report prints about the host it ran on.
@@ -154,8 +197,113 @@ func (l *Linux) SelinuxAvailable() bool {
 	return isDir(l.BooleanRoot)
 }
 
-// The booted mode decides whether the policy can block an exploit at all. The
-// name only exists in the config, so it is what will load, not what is loaded.
+// KernelBaseVersion is the running kernel reduced to its numeric prefix
+// ("6.8.0-45-generic" -> "6.8.0"), the form CVE CPEs are written in.
+func (l *Linux) KernelBaseVersion() (version, major string, ok bool) {
+	release, err := l.readFile(filepath.Join(l.SysctlRoot, "kernel", "osrelease"))
+	if err != nil {
+		return "", "", false
+	}
+	return KernelVersion(release)
+}
+
+const policyToolTimeout = 10 * time.Second
+
+// PolicyModules returns the loaded SELinux policy module names.
+func (l *Linux) PolicyModules(ctx context.Context) ([]string, error) {
+	l.polMu.Lock()
+	if l.polModsDone {
+		defer l.polMu.Unlock()
+		return l.polMods, l.polModsErr
+	}
+	l.polMu.Unlock()
+	mods, err := l.policyModules(ctx)
+	l.polMu.Lock()
+	defer l.polMu.Unlock()
+	l.polMods, l.polModsErr, l.polModsDone = mods, err, true
+	return mods, err
+}
+
+func (l *Linux) policyModules(ctx context.Context) ([]string, error) {
+	if _, err := l.lookPathFn()("semodule"); err != nil {
+		return nil, ErrAbsent
+	}
+	ctx, cancel := context.WithTimeout(ctx, policyToolTimeout)
+	defer cancel()
+	stdout, _, err := l.execFn()(ctx, "semodule", "--list-modules")
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil, ErrAbsent
+		}
+		return nil, err
+	}
+	return parseModuleList(string(stdout)), nil
+}
+
+// PermissiveDomains returns the SELinux domains running permissive.
+func (l *Linux) PermissiveDomains(ctx context.Context) ([]string, error) {
+	l.polMu.Lock()
+	if l.polDomDone {
+		defer l.polMu.Unlock()
+		return l.polDomains, l.polDomErr
+	}
+	l.polMu.Unlock()
+	domains, err := l.permissiveDomains(ctx)
+	l.polMu.Lock()
+	defer l.polMu.Unlock()
+	l.polDomains, l.polDomErr, l.polDomDone = domains, err, true
+	return domains, err
+}
+
+func (l *Linux) permissiveDomains(ctx context.Context) ([]string, error) {
+	if _, err := l.lookPathFn()("semanage"); err != nil {
+		return nil, ErrAbsent
+	}
+	ctx, cancel := context.WithTimeout(ctx, policyToolTimeout)
+	defer cancel()
+	stdout, _, err := l.execFn()(ctx, "semanage", "permissive", "-l")
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil, ErrAbsent
+		}
+		return nil, err
+	}
+	return parsePermissiveList(string(stdout)), nil
+}
+
+func parseModuleList(raw string) []string {
+	var out []string
+	for _, line := range strings.Split(raw, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		name := fields[0]
+		if name == "Module" || name == "module" {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
+func parsePermissiveList(raw string) []string {
+	var out []string
+	for _, line := range strings.Split(raw, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "Permissive domains") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		out = append(out, fields[0])
+	}
+	return out
+}
+
+// The booted mode decides whether the policy can block exploits. The config
+// name is what will load after a reboot.
 func (l *Linux) selinux() *SELinux {
 	out := &SELinux{}
 	if raw, err := os.ReadFile(l.SELinuxConfig); err == nil {
@@ -342,7 +490,7 @@ func nextToken(s string, i int) (start, end, next int) {
 // release changelog answers. Cached including failures: one run asks about one
 // kernel, and a retry only costs time.
 func (l *Linux) changeLogDate(release string) time.Time {
-	version, major, ok := kernelVersion(release)
+	version, major, ok := KernelVersion(release)
 	if !ok {
 		return time.Time{}
 	}
@@ -419,9 +567,9 @@ func parseChangeLogDate(head string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// kernelVersion reduces a release to what the changelog is named after:
+// KernelVersion reduces a release to what the changelog is named after:
 // "6.8.5-300.fc45.x86_64" is "6.8.5" in "v6.x".
-func kernelVersion(release string) (version, major string, ok bool) {
+func KernelVersion(release string) (version, major string, ok bool) {
 	base := release
 	if i := strings.IndexAny(base, "-+"); i >= 0 {
 		base = base[:i]
