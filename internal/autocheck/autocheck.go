@@ -322,3 +322,102 @@ func Run(ctx context.Context, o Options) (Report, error) {
 // Results keep candidate order regardless of completion order; candidates
 // past the run cap are recorded as skipped. Each worker owns its VM run:
 // poc.Runner stages into a unique temp dir, so runs are independent.
+func executeAll(ctx context.Context, runner PocRunner, linux *host.Linux, o Options, rep Report, searchList []intel.CVE, maxRuns, workers int, say func(string, ...any)) []RunResult {
+	type task struct {
+		cve string
+		poc intel.PoC
+	}
+	var tasks []task
+	for _, cve := range searchList {
+		for _, candidate := range rep.PoCs[cve.ID] {
+			tasks = append(tasks, task{cve: cve.ID, poc: candidate})
+		}
+	}
+	runnable := min(len(tasks), maxRuns)
+	results := make([]RunResult, len(tasks))
+	for i, t := range tasks {
+		results[i] = RunResult{CVE: t.cve, PoC: t.poc}
+		if i >= runnable {
+			results[i].Skipped = "run cap reached"
+		}
+	}
+	if runnable == 0 {
+		return results
+	}
+	workers = min(workers, runnable)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= runnable {
+					return
+				}
+				t := tasks[i]
+				if err := ctx.Err(); err != nil {
+					results[i].Skipped = err.Error()
+					continue
+				}
+				say("run %d/%d %s %s ...", i+1, runnable, t.cve, t.poc.Repo)
+				out, err := runner(ctx, poc.Options{
+					Source: t.poc.URL, Args: o.PocArgs, Kernel: o.PocKernel, Linux: linux,
+				})
+				if err != nil {
+					say("  -> [%s %s] error: %v", t.cve, t.poc.Repo, err)
+					results[i].Skipped = err.Error()
+					continue
+				}
+				say("  -> [%s %s] %s (%s) %s, %dms", t.cve, t.poc.Repo, out.Verdict, valueOr(out.Vulnerability, "inconclusive"), out.Reason, out.DurationMS)
+				results[i].Outcome = out
+			}
+		}()
+	}
+	wg.Wait()
+	return results
+}
+
+func (o Options) lookup(ctx context.Context, base string) (intel.Result, error) {
+	if o.Intel == nil {
+		return intel.Result{}, fmt.Errorf("no intel client configured")
+	}
+	return o.Intel.Lookup(ctx, base, o.Search)
+}
+
+// SelectedCVEs returns the CVEs PoC search ran over, in search order.
+func (r Report) SelectedCVEs() []intel.CVE {
+	ids := make([]string, 0, len(r.PoCs))
+	for id := range r.PoCs {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	out := make([]intel.CVE, 0, min(len(ids), len(r.CVEs)))
+	byID := make(map[string]intel.CVE, len(r.CVEs))
+	for _, cve := range r.CVEs {
+		byID[cve.ID] = cve
+	}
+	for _, id := range ids {
+		if cve, ok := byID[id]; ok {
+			out = append(out, cve)
+		}
+	}
+	return out
+}
+
+func positive(v, def int) int {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+func valueOr(v, fallback string) string {
+	if v == "" {
+		return fallback
+	}
+	return v
+}
+
+func emptyTo(v, fallback string) string { return valueOr(v, fallback) }
