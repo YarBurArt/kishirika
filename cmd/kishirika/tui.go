@@ -214,3 +214,318 @@ func (m tuiModel) visibleCVEs() []intel.CVE {
 	}
 	return out
 }
+
+func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+		return m.clampViews(), nil
+	case tea.MouseMsg:
+		if msg.Button == tea.MouseButtonWheelUp {
+			return m.moveSel(-3)
+		}
+		if msg.Button == tea.MouseButtonWheelDown {
+			return m.moveSel(3)
+		}
+		if msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress {
+			return m.handleClick(msg.X, msg.Y)
+		}
+	case hardDoneMsg:
+		m.result, m.info, m.infoLoaded = msg.res, msg.info, true
+		m.hardRunning, m.hardLoaded = false, true
+		m.findSel, m.findTop = 0, 0
+	case autoDoneMsg:
+		if msg.run != m.autoRun {
+			return m, nil // result from a cancelled, restarted run
+		}
+		m.autoRunning, m.autoDone = false, true
+		m.autoRep = msg.rep
+		m.cveSel, m.cveTop = 0, 0
+		if m.autoCancelled {
+			m.autoErr = "" // Cancelling is expected here, so there is no error to show.
+		} else if msg.err != nil {
+			m.autoErr = msg.err.Error()
+		} else {
+			m.autoErr = ""
+		}
+	case tickMsg:
+		m.frame++
+		if m.autoRunning && m.liveBuf != nil {
+			m.liveLines = m.liveBuf.snapshot()
+		}
+		if m.hardRunning || m.autoRunning {
+			return m, tickCmd()
+		}
+	case tea.KeyMsg:
+		return m.updateKey(msg)
+	}
+	return m, nil
+}
+
+func (m tuiModel) moveSel(delta int) (tea.Model, tea.Cmd) {
+	switch m.tab {
+	case tabHardening:
+		m = m.withFindSel(m.findSel + delta)
+	case tabAuto:
+		if m.autoRunning {
+			// Scroll the live tail instead of a selection.
+			maxBack := max(0, len(m.liveLines)-m.liveWindow())
+			m.liveBack = clampSel(m.liveBack-delta, maxBack+1)
+		} else {
+			m = m.withCVESel(m.cveSel + delta)
+		}
+	case tabFilters:
+		m.filterSel = clampSel(m.filterSel+delta, 4)
+	}
+	return m, nil
+}
+
+// clampViews keeps the highlight on screen after a list or window change.
+func (m tuiModel) clampViews() tuiModel {
+	// withFindSel/withCVESel also pull the viewport back to the selection
+	// when pageLines() shrinks on a window resize.
+	return m.withFindSel(m.findSel).withCVESel(m.cveSel)
+}
+
+func clampTop(top, total, page int) int {
+	return min(max(0, top), max(0, total-page))
+}
+
+// withFindSel and withCVESel move the selection with minimal scrolling: the
+// viewport only moves when the selection leaves it, so clicking a visible
+// row never makes the list jump.
+func (m tuiModel) withFindSel(sel int) tuiModel {
+	n := len(m.visibleFindings())
+	m.findSel = clampSel(sel, n)
+	page := m.pageLines()
+	if m.findSel < m.findTop {
+		m.findTop = m.findSel
+	}
+	if m.findSel >= m.findTop+page {
+		m.findTop = m.findSel - page + 1
+	}
+	m.findTop = clampTop(m.findTop, n, page)
+	return m
+}
+
+func (m tuiModel) withCVESel(sel int) tuiModel {
+	n := len(m.visibleCVEs())
+	m.cveSel = clampSel(sel, n)
+	page := m.pageLines()
+	if m.cveSel < m.cveTop {
+		m.cveTop = m.cveSel
+	}
+	if m.cveSel >= m.cveTop+page {
+		m.cveTop = m.cveSel - page + 1
+	}
+	m.cveTop = clampTop(m.cveTop, n, page)
+	return m
+}
+
+func (m tuiModel) liveWindow() int { return max(5, m.height-8) }
+
+// handleClick implements tab clicks and row selection. Coordinates are
+// 0-based screen cells matching View() lines.
+func (m tuiModel) handleClick(x, y int) (tea.Model, tea.Cmd) {
+	if y == 0 {
+		// Title row: "kishirika" (9) + 3 spaces, then padded tab labels.
+		pos := 12
+		for i, name := range tabNames {
+			width := len(name) + 3 // padding 1+1 + trailing space in View
+			if x >= pos && x < pos+width {
+				m.tab = i
+				return m, nil
+			}
+			pos += width
+		}
+		return m, nil
+	}
+	switch m.tab {
+	case tabHardening:
+		if !m.hardLoaded || m.hardRunning {
+			return m, nil
+		}
+		findings := m.visibleFindings()
+		idx := m.findTop + (y - m.hardeningRowTop())
+		if idx >= 0 && idx < len(findings) {
+			m = m.withFindSel(idx)
+		}
+	case tabAuto:
+		if m.autoRunning || !m.autoDone {
+			return m, nil
+		}
+		visible := m.visibleCVEs()
+		idx := m.cveTop + (y - m.autoRowTop())
+		if idx >= 0 && idx < len(visible) {
+			m = m.withCVESel(idx)
+		}
+	case tabFilters:
+		row := y - 4 // pane border on line 3, first row on line 4
+		if row >= 0 && row < 4 {
+			m.filterSel = row
+			return m.activateFilter("enter")
+		}
+	}
+	return m, nil
+}
+
+func (m tuiModel) hardeningRowTop() int {
+	y := 3
+	if m.hardRunning || !m.hardLoaded {
+		y += 2
+	} else {
+		y += len(m.result.Families) + 1
+	}
+	return y + 1 // pane top border
+}
+
+func (m tuiModel) autoRowTop() int {
+	y := 3
+	if m.autoErr != "" {
+		y++
+	}
+	if m.autoCancelled {
+		y++
+	}
+	return y + 3 // stats line, blank, pane top border
+}
+
+func clampSel(sel, total int) int {
+	return min(max(0, sel), max(0, total-1))
+}
+
+func (m tuiModel) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	m.notice = ""
+	switch msg.String() {
+	case "ctrl+c":
+		if m.stop != nil {
+			m.stop()
+		}
+		return m, tea.Quit
+	case "q", "esc":
+		// q/esc cancel a running check without leaving the app.
+		if m.autoRunning {
+			return m.cancelAuto()
+		}
+		if m.tab == tabAuto {
+			m.tab = tabHardening
+			return m, nil
+		}
+		if m.autoErr != "" {
+			m.autoErr = ""
+		}
+		return m, nil
+	case "tab":
+		m.tab = (m.tab + 1) % len(tabNames)
+		return m, nil
+	case "shift+tab":
+		m.tab = (m.tab + len(tabNames) - 1) % len(tabNames)
+		return m, nil
+	case "1", "2", "3":
+		m.tab = int(msg.String()[0] - '1')
+		return m, nil
+	}
+	switch m.tab {
+	case tabHardening:
+		return m.updateHardening(msg)
+	case tabAuto:
+		return m.updateAuto(msg)
+	case tabFilters:
+		return m.updateFilters(msg)
+	}
+	return m, nil
+}
+
+// cancelAuto stops the check and keeps whatever the pipeline found. A later
+// enter gets a fresh context.
+func (m tuiModel) cancelAuto() (tea.Model, tea.Cmd) {
+	if m.stop != nil {
+		m.stop()
+	}
+	m.autoCancelled = true
+	m.autoRunning = false
+	m.liveBack = 0
+	return m, nil
+}
+
+func (m tuiModel) updateHardening(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "up", "k":
+		return m.moveSel(-1)
+	case "down", "j":
+		return m.moveSel(1)
+	case "pgup":
+		return m.moveSel(-m.pageLines())
+	case "pgdown":
+		return m.moveSel(m.pageLines())
+	case "g", "home":
+		m = m.withFindSel(0)
+	case "G", "end":
+		m = m.withFindSel(len(m.visibleFindings()) - 1)
+	case "v":
+		m.verbose = !m.verbose
+		m = m.withFindSel(0)
+	case "r":
+		if !m.hardRunning {
+			m.hardRunning = true
+			return m, tea.Batch(m.hardeningCmd(), tickCmd())
+		}
+	}
+	return m, nil
+}
+
+func (m tuiModel) updateAuto(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.autoRunning {
+		switch msg.String() {
+		case "up", "k":
+			return m.moveSel(-1)
+		case "down", "j":
+			return m.moveSel(1)
+		case "pgup":
+			return m.moveSel(-m.liveWindow())
+		case "pgdown":
+			return m.moveSel(m.liveWindow())
+		case "g", "home":
+			m.liveBack = max(0, len(m.liveLines)-m.liveWindow())
+			return m, nil
+		case "G", "end":
+			m.liveBack = 0
+			return m, nil
+		}
+		return m, nil
+	}
+	switch msg.String() {
+	case "enter", "r":
+		m.autoRun++
+		m.ctx, m.stop = context.WithCancel(context.Background())
+		m.liveBuf = &lineBuffer{}
+		m.liveLines = nil
+		m.liveBack = 0
+		m.autoCancelled = false
+		m.autoRunning = true
+		m.autoDone = false
+		m.autoErr = ""
+		return m, tea.Batch(m.autoCmd(), tickCmd())
+	case "up", "k":
+		return m.moveSel(-1)
+	case "down", "j":
+		return m.moveSel(1)
+	case "pgup":
+		return m.moveSel(-m.pageLines())
+	case "pgdown":
+		return m.moveSel(m.pageLines())
+	case "g", "home":
+		m = m.withCVESel(0)
+	case "G", "end":
+		m = m.withCVESel(len(m.visibleCVEs()) - 1)
+	case "c":
+		return m.copyLinks()
+	case "e":
+		return m.exportLinks()
+	}
+	return m, nil
+}
+
+// cveLinks collects exploit links for a CVE: found PoC URLs plus references
+// that pass the same rule (CVE id in the GitHub repo name, or a raw .c file).
+// CVE records such as CVEProject/cvelistV5 are not exploits and are dropped.
