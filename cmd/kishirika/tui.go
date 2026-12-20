@@ -529,3 +529,117 @@ func (m tuiModel) updateAuto(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // cveLinks collects exploit links for a CVE: found PoC URLs plus references
 // that pass the same rule (CVE id in the GitHub repo name, or a raw .c file).
 // CVE records such as CVEProject/cvelistV5 are not exploits and are dropped.
+func cveLinks(rep autocheck.Report, cve intel.CVE) []string {
+	raw := make([]string, 0, len(rep.PoCs[cve.ID])+len(cve.ExploitRefs)+len(cve.References))
+	for _, poc := range rep.PoCs[cve.ID] {
+		if poc.URL != "" {
+			raw = append(raw, poc.URL)
+		} else if poc.Repo != "" {
+			raw = append(raw, "https://github.com/"+poc.Repo)
+		}
+	}
+	for _, ref := range append(append([]string{}, cve.ExploitRefs...), cve.References...) {
+		if _, ok := intel.PoCFromURL(cve.ID, ref); ok {
+			raw = append(raw, ref)
+		}
+	}
+	seen := make(map[string]bool, len(raw))
+	links := make([]string, 0, len(raw))
+	for _, link := range raw {
+		if link != "" && !seen[link] {
+			seen[link] = true
+			links = append(links, link)
+		}
+	}
+	return links
+}
+
+// copyLinks writes links to the clipboard with OSC 52 so copying works even
+// while the alternate screen and mouse capture are active.
+func (m tuiModel) copyLinks() (tea.Model, tea.Cmd) {
+	visible := m.visibleCVEs()
+	if len(visible) == 0 {
+		return m, nil
+	}
+	links := cveLinks(m.autoRep, visible[min(m.cveSel, len(visible)-1)])
+	if len(links) == 0 {
+		m.notice = "no links for this CVE"
+		return m, nil
+	}
+	text := strings.Join(links, "\n") + "\n"
+	if m.out == nil {
+		m.notice = "clipboard unavailable"
+		return m, nil
+	}
+	_, err := fmt.Fprintf(m.out, "\x1b]52;c;%s\x1b\\", base64.StdEncoding.EncodeToString([]byte(text)))
+	if err != nil {
+		m.notice = "copy failed: " + err.Error()
+		return m, nil
+	}
+	m.notice = fmt.Sprintf("copied %d links", len(links))
+	return m, nil
+}
+
+// exportLinks is the fallback for terminals that ignore OSC 52.
+func (m tuiModel) exportLinks() (tea.Model, tea.Cmd) {
+	const path = "kishirika-links.txt"
+	var lines []string
+	for _, cve := range m.visibleCVEs() {
+		links := cveLinks(m.autoRep, cve)
+		if len(links) == 0 {
+			continue
+		}
+		lines = append(lines, cve.ID)
+		for _, link := range links {
+			lines = append(lines, "  "+link)
+		}
+	}
+	if len(lines) == 0 {
+		m.notice = "no links to export"
+		return m, nil
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		m.notice = "export failed: " + err.Error()
+		return m, nil
+	}
+	m.notice = "links written to " + path
+	return m, nil
+}
+
+func (m tuiModel) updateFilters(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "up", "k":
+		return m.moveSel(-1)
+	case "down", "j":
+		return m.moveSel(1)
+	case "left", "right", "h", "l", " ", "enter":
+		return m.activateFilter(msg.String())
+	}
+	return m, nil
+}
+
+func (m tuiModel) activateFilter(key string) (tea.Model, tea.Cmd) {
+	switch m.filterSel {
+	case 0:
+		if key == "left" || key == "h" {
+			m.minSevIdx = max(0, m.minSevIdx-1)
+		} else {
+			m.minSevIdx = (m.minSevIdx + 1) % len(severities)
+		}
+	case 1:
+		m.famSysctl = !m.famSysctl
+	case 2:
+		m.famSELinux = !m.famSELinux
+	case 3:
+		m.verbose = !m.verbose
+		m.findSel, m.findTop = 0, 0
+	}
+	return m.clampViews(), nil
+}
+
+// pageLines is the table height: terminal minus header, stats, detail
+// strip and footer.
+func (m tuiModel) pageLines() int { return max(5, m.height-16) }
+
+func (m tuiModel) spin() string { return spinner[m.frame%len(spinner)] }
+
