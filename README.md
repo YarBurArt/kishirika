@@ -72,25 +72,15 @@ Hardening checks cover kernel parameters and SELinux booleans/policies;
   kishirika -a --json
   NVD_API_KEY=... GITHUB_TOKEN=... kishirika -a --poc-kernel v6.1
 
-- Interactive TUI dashboard (Bubble Tea): hardening findings browser,
-  live auto-check pipeline with CVE/PoC panels, filter toggles. `q`/`esc`
-  cancel a running check without leaving the app (partial results are kept),
-  or leave the auto-check tab; `ctrl+c` quits. Select a CVE and press `c` to
-  copy its PoC/reference links to the clipboard (OSC 52), or `e` to write
-  every found link to `kishirika-links.txt`. `--poc-kernel` also overrides
-  the CVE lookup version, so an older kernel with many known CVEs can be
-  tested from a newer host:
+- Interactive TUI dashboard (hardening, live auto-check, filters).
+  --poc-kernel also overrides the CVE lookup version, so older kernels
+  with many known CVEs can be tested from a newer host:
   kishirika -t
   kishirika -t --poc-kernel v5.11
 
 - Save the report to a file as well:
   kishirika -o report.txt
   kishirika -a --json -o report.json
-
-- Hide findings below a severity, or one family (display only; exit codes
-  and --json always use the full result):
-  kishirika --min-severity high
-  kishirika --family sysctl
 
 - Run one PoC in a microVM on the running kernel:
   kishirika --run-poc ./path/to/repo
@@ -104,7 +94,7 @@ Flags:
   -v, --verbose          print passing checks
       --json             machine-readable output
   -a, --auto-check       CVE lookup by kernel version, PoC search and runs
-  -t, --tui              interactive TUI dashboard (see above)
+  -t, --tui              interactive menu
   -o, --report PATH      also write the report to PATH (mode 0600)
       --min-severity LVL hide findings below info|low|medium|high|critical
       --family NAME      hardening family only: sysctl or selinux (repeatable)
@@ -113,6 +103,7 @@ Flags:
       --poc-kernel KERN  look up KERN's CVEs and boot vng with it (e.g. v5.11)
       --poc-log PATH     write the full PoC log to a new file (mode 0600)
   -h, --help             show this help
+
 ```
 
 ## Auto-check (`-a`)
@@ -143,5 +134,18 @@ The checks are tested against a fake `host.Reader`; run `go test ./...`.
 
 ## Public data from
 
+Check tables:
+
 - https://github.com/CISOfy/lynis
 - https://github.com/fedora-selinux/selinux-playbooks
+
+`-a` feeds:
+
+- https://api.osv.dev/v1/query
+- https://services.nvd.nist.gov/rest/json/cves/2.0
+- https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json
+- https://api.github.com/search/repositories
+
+Build date fallback:
+
+- https://cdn.kernel.org/pub/linux/kernel
