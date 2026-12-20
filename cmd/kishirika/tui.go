@@ -853,3 +853,155 @@ func (m tuiModel) autoView() string {
 	return b.String()
 }
 
+func kevText(n int) string {
+	if n == 0 {
+		return "0 in KEV"
+	}
+	return accentStyle.Render(fmt.Sprintf("%d in KEV", n))
+}
+
+func cveRow(rep autocheck.Report, cve intel.CVE) string {
+	kev := "    "
+	if cve.InKEV {
+		kev = accentStyle.Render("KEV ")
+	}
+	score := "    -"
+	if cve.CVSS != nil {
+		score = fmt.Sprintf("%5.1f", *cve.CVSS)
+	}
+	pocs := rep.PoCs[cve.ID]
+	pocText := "-"
+	if len(pocs) > 0 {
+		pocText = fmt.Sprintf("%d PoC", len(pocs))
+	}
+	run := "-"
+	for _, r := range rep.Runs {
+		if r.CVE == cve.ID && r.Skipped == "" {
+			run = runStatus(r.Outcome.Verdict, r.Outcome.Vulnerability, r.Outcome.Reason)
+			break
+		}
+	}
+	return fmt.Sprintf("  %-16s %-9s %s %s %-7s %s", cve.ID, sevText(cve.Severity), score, kev, pocText, runVerdict(run))
+}
+
+func runVerdict(s string) string {
+	switch {
+	case strings.HasPrefix(s, "reproduced"):
+		return accentStyle.Render(s)
+	case strings.HasPrefix(s, "failed"):
+		return failStyle.Render(s)
+	case strings.HasPrefix(s, "ran-clean"):
+		return passStyle.Render(s)
+	default:
+		return secondStyle.Render(s)
+	}
+}
+
+func cveDetail(rep autocheck.Report, cve intel.CVE, width int) string {
+	var b strings.Builder
+	// The row already has the ID and verdict, so show the description and links.
+	if cve.Description != "" {
+		b.WriteString(wrapText(cve.Description, width) + "\n")
+	}
+	links := cveLinks(rep, cve)
+	const maxLinks = 8
+	for i, link := range links {
+		if i >= maxLinks {
+			fmt.Fprintf(&b, "+%d more links (e exports all)\n", len(links)-maxLinks)
+			break
+		}
+		b.WriteString(link + "\n")
+	}
+	if b.Len() == 0 {
+		return dimStyle.Render("No description or links for this CVE.")
+	}
+	return b.String()
+}
+
+func runStatus(verdict, vuln, reason string) string {
+	s := verdict
+	if vuln != "" {
+		s += " (" + vuln + ")"
+	}
+	if reason != "" {
+		s += " " + reason
+	}
+	return s
+}
+
+func (m tuiModel) filtersView() string {
+	rows := []struct{ label, value string }{
+		{"Min severity", "◂ " + string(m.minSeverity()) + " ▸"},
+		{"Family sysctl", checkbox(m.famSysctl)},
+		{"Family selinux", checkbox(m.famSELinux)},
+		{"Verbose (show passing)", checkbox(m.verbose)},
+	}
+	var b strings.Builder
+	for i, row := range rows {
+		line := fmt.Sprintf("%-24s %s", row.label, row.value)
+		if i == m.filterSel {
+			b.WriteString(accentStyle.Render("▸") + selectedStyle.Render(" "+line) + "\n")
+		} else {
+			b.WriteString(secondStyle.Render("  "+line) + "\n")
+		}
+	}
+	b.WriteString("\n" + dimStyle.Render("Filters apply live to the Hardening tab and to the next auto-check run."))
+	return paneStyle.Width(m.paneWidth()).Render(b.String())
+}
+
+func checkbox(on bool) string {
+	if on {
+		return "[x]"
+	}
+	return "[ ]"
+}
+
+func sevText(s check.Severity) string {
+	if s == "" {
+		return "-"
+	}
+	return strings.ToLower(string(s))
+}
+
+func wrapText(s string, width int) string {
+	if width <= 0 {
+		width = 40
+	}
+	var out []string
+	for _, para := range strings.Split(s, "\n") {
+		line := ""
+		for _, word := range strings.Fields(para) {
+			if line == "" {
+				line = word
+			} else if len(line)+1+len(word) <= width {
+				line += " " + word
+			} else {
+				out = append(out, line)
+				line = word
+			}
+		}
+		if line != "" {
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func runTUI(stdin io.Reader, stdout, stderr io.Writer, linux *host.Linux, d deps) int {
+	if stdin == nil {
+		stdin = os.Stdin
+	}
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	model := initialModel(linux, d)
+	model.out = stdout
+	program := tea.NewProgram(model,
+		tea.WithInput(stdin), tea.WithOutput(stdout),
+		tea.WithAltScreen(), tea.WithMouseCellMotion())
+	if _, err := program.Run(); err != nil {
+		fmt.Fprintf(stderr, "kishirika: %v\n", err)
+		return exitUsage
+	}
+	return exitClean
+}
