@@ -37,3 +37,7 @@ bin/
 result
 result-*
 cmd/kishirika/kishirika
+/main
+
+# TUI link export
+kishirika-links.txt
